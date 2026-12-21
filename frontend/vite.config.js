@@ -13,13 +13,13 @@ export default defineConfig({
     fs: {
       allow: [
         // Allow workspace root so Backend files can be imported
-        path.resolve(__dirname, '../..'),
+        path.resolve(__dirname, '..'),
       ],
     },
     proxy: {
-      '/auth': 'http://127.0.0.1:8001',
-      '/admin': 'http://127.0.0.1:8001',
-      '/api': 'http://127.0.0.1:8001',
+      '/auth': 'http://127.0.0.1:8000',
+      '/admin': 'http://127.0.0.1:8000',
+      '/api': 'http://127.0.0.1:8000',
     },
   },
 });

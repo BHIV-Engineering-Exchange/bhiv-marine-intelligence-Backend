@@ -13,7 +13,7 @@ import financial from '../../mmr_financial_assessment.json';
 
 const LOCAL_SOURCE = 'verified local canonical data layer';
 export const LIVE_API_BASE = import.meta.env.VITE_MMR_API_BASE_URL || 'http://163.128.209.18:8013';
-export const BACKEND_API_BASE = import.meta.env.VITE_BACKEND_API_BASE_URL || 'http://127.0.0.1:8000';
+export const BACKEND_API_BASE = import.meta.env.VITE_BACKEND_API_BASE_URL || '';
 
 const AUTH_TOKEN_KEY = 'mmr_auth_token';
 
