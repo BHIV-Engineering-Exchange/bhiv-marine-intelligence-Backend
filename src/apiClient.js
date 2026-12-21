@@ -1,7 +1,7 @@
-import canonical from '../../../Backend/marine-intelligence-task/mmr_canonical_envelope.json';
-import feasibility from '../../../Backend/marine-intelligence-task/mmr_feasibility_assessment.json';
-import evidenceLog from '../../../Backend/marine-intelligence-task/mmr_evidence_log.json';
-import financial from '../../../Backend/marine-intelligence-task/mmr_financial_assessment.json';
+import canonical from '../../../Backend/bhiv-marine-intelligence-Backend-main/mmr_canonical_envelope.json';
+import feasibility from '../../../Backend/bhiv-marine-intelligence-Backend-main/mmr_feasibility_assessment.json';
+import evidenceLog from '../../../Backend/bhiv-marine-intelligence-Backend-main/mmr_evidence_log.json';
+import financial from '../../../Backend/bhiv-marine-intelligence-Backend-main/mmr_financial_assessment.json';
 
 /**
  * @typedef {'LOADING'|'READY'|'STALE'|'DEGRADED'|'ERROR'|'UNAVAILABLE'|'ONLINE'} DataState

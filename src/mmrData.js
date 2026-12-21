@@ -1,8 +1,8 @@
-import canonical from '../../../Backend/marine-intelligence-task/mmr_canonical_envelope.json';
-import feasibility from '../../../Backend/marine-intelligence-task/mmr_feasibility_assessment.json';
-import ports from '../../../Backend/marine-intelligence-task/ports.json';
-import logistics from '../../../Backend/marine-intelligence-task/logistics.json';
-import waterways from '../../../Backend/marine-intelligence-task/waterways.json';
+import canonical from '../../../Backend/bhiv-marine-intelligence-Backend-main/mmr_canonical_envelope.json';
+import feasibility from '../../../Backend/bhiv-marine-intelligence-Backend-main/mmr_feasibility_assessment.json';
+import ports from '../../../Backend/bhiv-marine-intelligence-Backend-main/ports.json';
+import logistics from '../../../Backend/bhiv-marine-intelligence-Backend-main/logistics.json';
+import waterways from '../../../Backend/bhiv-marine-intelligence-Backend-main/waterways.json';
 
 const canonicalEntities = canonical.entities;
 const coordinateToLatLng = ([longitude, latitude]) => [latitude, longitude];
