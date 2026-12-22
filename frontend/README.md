@@ -48,9 +48,9 @@ The **MMR Marine Intelligence Console** is a web-based spatial dashboard designe
 
 ### Installation
 
-1. Navigate to the `MMR` directory:
+1. Go to the `frontend` directory:
    ```bash
-   cd MMR
+   cd frontend
    ```
 
 2. Install dependencies:
@@ -59,7 +59,7 @@ The **MMR Marine Intelligence Console** is a web-based spatial dashboard designe
    ```
 
 3. Configure Environment Variables (Optional):
-   Create or edit `.env` in the `MMR/` folder:
+   Create or edit `.env` in the `frontend/` folder:
    ```env
    VITE_MMR_API_BASE_URL=""
    ```
@@ -74,7 +74,7 @@ The **MMR Marine Intelligence Console** is a web-based spatial dashboard designe
 
 ## 📜 Available Scripts
 
-In the `MMR` folder, you can run:
+In the `frontend` folder, you can run:
 
 | Command | Description |
 | :--- | :--- |
@@ -87,7 +87,7 @@ In the `MMR` folder, you can run:
 ## 📁 Project Structure
 
 ```
-MMR/
+frontend/
 ├── .env                       # Environment configuration (VITE_MMR_API_BASE_URL)
 ├── INTEGRATION_PLAN.md        # Technical specification for live observation API integration
 ├── index.html                 # HTML application entry point
@@ -114,3 +114,31 @@ When connected to the VANA MasterDB Observation API , the console verifies:
 ---
 
 
+
+
+## Running with the backend (unified repository)
+
+The backend lives at the repository root and this console lives in `frontend/`.
+
+1. Create a `.env` file in the repository root with a local test key (never commit this file):
+
+        AUTH_SECRET_KEY=<a long random string>
+
+2. From the repository root, install the backend dependencies and create a test administrator:
+
+        pip install -r requirements.txt
+        python -m backend.create_admin
+
+3. Start the backend:
+
+        python -m uvicorn backend.main:app --port 8000
+
+4. In a second terminal, start the console:
+
+        cd frontend
+        npm ci
+        npm run dev
+
+5. Open `http://localhost:5173` and sign in with the administrator you created.
+
+In development, the Vite proxy forwards `/auth`, `/admin` and `/api` to `http://127.0.0.1:8000`. For a deployed console, set `VITE_BACKEND_API_BASE_URL` or serve the console and API from the same origin.
