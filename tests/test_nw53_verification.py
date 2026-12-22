@@ -1,5 +1,6 @@
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -129,7 +130,9 @@ class TestNW53Verification(unittest.TestCase):
 
     def test_intelligence_pipeline_execution(self):
         """Run full mmr_intelligence pipeline and verify terminal classifications."""
-        output = run_pipeline(CONFIG)
+        with tempfile.TemporaryDirectory() as tmp:
+            config = {**CONFIG, "output_path": str(Path(tmp) / "result.json")}
+            output = run_pipeline(config)
         self.assertGreater(len(output["results"]), 0)
 
         results_by_id = {r["entity_id"]: r for r in output["results"]}
