@@ -100,6 +100,7 @@ jobs:
       - name: Validate backend Python
         run: |
           python -m compileall -q backend
+
           echo "Python compilation passed."
 
       - name: Backend security scan
@@ -141,7 +142,7 @@ jobs:
 
 
   # ==========================================================
-  # 2. BUILD AND PUSH DOCKER IMAGES
+  # 2. BUILD AND PUSH PRODUCTION IMAGES
   # ==========================================================
 
   build:
@@ -216,7 +217,7 @@ jobs:
 
 
   # ==========================================================
-  # 3. DEPLOY TO VM
+  # 3. DEPLOY TO PRODUCTION VM
   # ==========================================================
 
   deploy:
@@ -224,7 +225,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: build
     environment: production
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     env:
       DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
@@ -252,6 +253,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y sshpass
 
+      # ------------------------------------------------------
+      # Validate secrets
+      # ------------------------------------------------------
+
       - name: Validate production secrets
         run: |
           set -euo pipefail
@@ -266,10 +271,12 @@ jobs:
             VM_APP_DIR \
             MARINE_ENV_FILE
           do
+
             if [ -z "${!name:-}" ]; then
               echo "::error::Missing GitHub secret: $name"
               exit 1
             fi
+
           done
 
           if [ "$VM_APP_DIR" != "MARINE_INTELLIGENCE" ]; then
@@ -277,12 +284,70 @@ jobs:
             exit 1
           fi
 
+          if [[ ! "$VM_PORT" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid VM_PORT."
+            exit 1
+          fi
+
+          if [[ ! "$SHORT_SHA" =~ ^[a-f0-9]{7}$ ]]; then
+            echo "::error::Invalid release tag."
+            exit 1
+          fi
+
           echo "Production secrets validated."
 
-     
+      # ------------------------------------------------------
+      # Configure SSH
+      # ------------------------------------------------------
+
+      - name: Configure SSH connection
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+
+          touch "$HOME/.ssh/marine_known_hosts"
+          chmod 600 "$HOME/.ssh/marine_known_hosts"
+
+          cat > "$HOME/.ssh/marine_config" <<EOF
+          Host marine-production
+              HostName $VM_IP
+              User $VM_USERNAME
+              Port $VM_PORT
+              StrictHostKeyChecking accept-new
+              UserKnownHostsFile ~/.ssh/marine_known_hosts
+              ConnectTimeout 30
+              ServerAliveInterval 30
+              ServerAliveCountMax 10
+              NumberOfPasswordPrompts 1
+              PreferredAuthentications password,keyboard-interactive
+              PubkeyAuthentication no
+          EOF
+
+          chmod 600 "$HOME/.ssh/marine_config"
+
+          echo "SSH configuration created."
+
+      - name: Verify VM connectivity
+        run: |
+          set -euo pipefail
+
+          export SSHPASS="$VM_PASSWORD"
+
+          sshpass -e ssh \
+            -F "$HOME/.ssh/marine_config" \
+            marine-production \
+            'echo "SSH connection successful"; docker --version; docker compose version'
+
+      # ------------------------------------------------------
+      # Create production environment
+      # ------------------------------------------------------
+
       - name: Create production environment
         run: |
           set -euo pipefail
+
           umask 077
 
           printf '%s\n' "$MARINE_ENV_FILE" \
@@ -305,6 +370,8 @@ jobs:
 
       - name: Validate production environment
         run: |
+          set -euo pipefail
+
           python3 <<'PY'
           import re
           from pathlib import Path
@@ -312,6 +379,7 @@ jobs:
           values = {}
 
           for line in Path(".env").read_text().splitlines():
+
               line = line.strip()
 
               if not line or line.startswith("#") or "=" not in line:
@@ -319,16 +387,19 @@ jobs:
 
               key, value = line.split("=", 1)
 
-              if key.strip() in values:
+              key = key.strip()
+              value = value.strip()
+
+              if key in values:
                   raise SystemExit(f"Duplicate variable: {key}")
 
-              values[key.strip()] = value.strip()
+              values[key] = value
 
           secret = values.get("AUTH_SECRET_KEY", "")
 
           if not re.fullmatch(r"[a-fA-F0-9]{64}", secret):
               raise SystemExit(
-                  "AUTH_SECRET_KEY must be a 64-character hexadecimal key."
+                  "AUTH_SECRET_KEY must contain 64 hexadecimal characters."
               )
 
           if values.get("DATABASE_PATH") != "/app/data/marine_intelligence.db":
@@ -340,15 +411,21 @@ jobs:
           if values.get("FRONTEND_PORT") != "8092":
               raise SystemExit("Invalid frontend port.")
 
+          if not re.fullmatch(
+              r"[a-f0-9]{7}", values.get("IMAGE_TAG", "")
+          ):
+              raise SystemExit("Invalid IMAGE_TAG.")
+
           print("Production environment validated.")
           PY
+
+      # ------------------------------------------------------
+      # Generate production Compose
+      # ------------------------------------------------------
 
       - name: Generate production Compose file
         run: |
           set -euo pipefail
-
-          # Remove local build configuration.
-          # Production VM must pull prebuilt Docker Hub images.
 
           python3 -m pip install --quiet pyyaml
 
@@ -356,12 +433,25 @@ jobs:
           import yaml
           from pathlib import Path
 
-          source = Path("docker-compose.yml")
+          config = yaml.safe_load(
+              Path("docker-compose.yml").read_text()
+          )
 
-          config = yaml.safe_load(source.read_text())
+          expected = {
+              "marine-backend": "bhiv/marine-intelligence-backend",
+              "marine-frontend": "bhiv/marine-intelligence-frontend",
+          }
 
-          for service in config["services"].values():
+          if set(config["services"]) != set(expected):
+              raise SystemExit("Unexpected Compose services.")
+
+          for service_name, image in expected.items():
+
+              service = config["services"][service_name]
+
               service.pop("build", None)
+
+              service["image"] = image + ":${IMAGE_TAG}"
 
           Path("docker-compose.production.yml").write_text(
               yaml.safe_dump(config, sort_keys=False)
@@ -382,6 +472,7 @@ jobs:
       - name: Create deployment archive
         run: |
           set -euo pipefail
+
           umask 077
 
           mkdir -p deployment
@@ -402,9 +493,9 @@ jobs:
 
           chmod 600 deployment.tar.gz
 
-      # ------------------------------------------------------
-      # Prepare remote deployment script
-      # ------------------------------------------------------
+      # ======================================================
+      # REMOTE DEPLOYMENT AND AUTOMATIC ROLLBACK
+      # ======================================================
 
       - name: Create remote deployment script
         run: |
@@ -415,27 +506,39 @@ jobs:
           umask 077
 
           APP_DIR="$HOME/MARINE_INTELLIGENCE"
+          HISTORY_DIR="$APP_DIR/release_history"
 
-          mkdir -p "$APP_DIR/release_history"
+          mkdir -p "$APP_DIR" "$HISTORY_DIR"
 
           cd "$APP_DIR"
 
-          exec 9>release_history/.deploy.lock
+          exec 9>"$HISTORY_DIR/.deploy.lock"
           flock -w 60 9
 
           STAGING="$(mktemp -d "$APP_DIR/.deploy-stage.XXXXXX")"
-          BACKUP="$(mktemp -d "$APP_DIR/release_history/backup.XXXXXX")"
+          BACKUP="$(mktemp -d "$HISTORY_DIR/backup.XXXXXX")"
           DOCKER_CONFIG="$(mktemp -d)"
 
           export DOCKER_CONFIG
 
           MUTATED=0
           BACKUP_READY=0
+          PREVIOUS_TAG=""
+          SHORT_SHA="unknown"
 
           SERVICES=(
             marine-backend
             marine-frontend
           )
+
+          CONTAINERS=(
+            marine-intelligence-backend
+            marine-intelligence-frontend
+          )
+
+          # --------------------------------------------------
+          # Compose helper
+          # --------------------------------------------------
 
           compose() {
             docker compose \
@@ -446,23 +549,68 @@ jobs:
               "$@"
           }
 
+          # --------------------------------------------------
+          # Deployment event logging
+          # --------------------------------------------------
+
+          log_event() {
+
+            printf '%s | %s | %s\n' \
+              "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+              "$SHORT_SHA" \
+              "$1" \
+              >> "$HISTORY_DIR/DEPLOYMENT_EVENTS.log"
+
+          }
+
+          # --------------------------------------------------
+          # Docker image pull with retry
+          # --------------------------------------------------
+
+          pull_with_retry() {
+
+            local image="$1"
+            local attempt
+
+            for attempt in 1 2 3 4 5; do
+
+              echo "Pulling $image - attempt $attempt"
+
+              if timeout 180s docker pull "$image"; then
+                return 0
+              fi
+
+              sleep 15
+
+            done
+
+            return 1
+
+          }
+
+          # --------------------------------------------------
+          # Container and application health verification
+          # --------------------------------------------------
+
           health_check() {
+
             local attempt container status healthy
 
             for attempt in $(seq 1 36); do
 
               healthy=1
 
-              for container in \
-                marine-intelligence-backend \
-                marine-intelligence-frontend
-              do
+              echo "Health verification attempt $attempt/36"
+
+              for container in "${CONTAINERS[@]}"; do
 
                 status="$(docker inspect \
                   --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
                   "$container" 2>/dev/null || true)"
 
-                printf '%s=%s\n' "$container" "${status:-missing}"
+                printf '%s=%s\n' \
+                  "$container" \
+                  "${status:-missing}"
 
                 if [ "$status" != "healthy" ]; then
                   healthy=0
@@ -480,6 +628,8 @@ jobs:
                  curl -fsS --max-time 10 \
                    http://127.0.0.1:8092/ >/dev/null; then
 
+                echo "Application health checks passed."
+
                 return 0
 
               fi
@@ -488,20 +638,75 @@ jobs:
 
             done
 
+            echo "Application health verification failed."
+
             return 1
+
           }
 
-          rollback() {
-            echo "Restoring previous Marine Intelligence release."
+          # ==================================================
+          # AUTOMATIC ROLLBACK FUNCTION
+          # ==================================================
 
-            cp "$BACKUP/.env" "$APP_DIR/.env" || return 1
+          rollback() {
+
+            echo "========================================"
+            echo "STARTING AUTOMATIC ROLLBACK"
+            echo "========================================"
+
+            if [ "$BACKUP_READY" -ne 1 ]; then
+              echo "No previous successful release available."
+              return 1
+            fi
+
+            if [[ ! "$PREVIOUS_TAG" =~ ^[a-f0-9]{7}$ ]]; then
+              echo "Invalid previous release tag."
+              return 1
+            fi
+
+            echo "Failed release: $SHORT_SHA"
+            echo "Restoring release: $PREVIOUS_TAG"
+
+            log_event "ROLLBACK_STARTED"
+
+            # Restore previous environment and Compose.
+
+            cp "$BACKUP/.env" \
+              "$APP_DIR/.env" || return 1
 
             cp "$BACKUP/docker-compose.production.yml" \
               "$APP_DIR/docker-compose.production.yml" || return 1
 
             chmod 600 "$APP_DIR/.env" || return 1
 
+            # Ensure previous backend image exists.
+
+            if ! docker image inspect \
+              "bhiv/marine-intelligence-backend:$PREVIOUS_TAG" \
+              >/dev/null 2>&1; then
+
+              pull_with_retry \
+                "bhiv/marine-intelligence-backend:$PREVIOUS_TAG" \
+                || return 1
+
+            fi
+
+            # Ensure previous frontend image exists.
+
+            if ! docker image inspect \
+              "bhiv/marine-intelligence-frontend:$PREVIOUS_TAG" \
+              >/dev/null 2>&1; then
+
+              pull_with_retry \
+                "bhiv/marine-intelligence-frontend:$PREVIOUS_TAG" \
+                || return 1
+
+            fi
+
             compose config --quiet || return 1
+
+            # Recreate only Marine Intelligence services.
+            # Never delete persistent database volumes.
 
             compose up -d \
               --no-build \
@@ -511,51 +716,125 @@ jobs:
 
             health_check || return 1
 
-            printf '%s | ROLLBACK_SUCCESS\n' \
-              "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
-              >> release_history/DEPLOYMENT_EVENTS.log
+            printf '%s\n' "$PREVIOUS_TAG" \
+              > "$HISTORY_DIR/LAST_GOOD_TAG.tmp" || return 1
 
-            echo "Previous application release restored."
+            mv "$HISTORY_DIR/LAST_GOOD_TAG.tmp" \
+              "$HISTORY_DIR/LAST_GOOD_TAG" || return 1
+
+            log_event "ROLLBACK_SUCCESS_TO_$PREVIOUS_TAG"
+
+            printf '| %s | %s | ROLLBACK | Restored %s |\n' \
+              "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+              "$SHORT_SHA" \
+              "$PREVIOUS_TAG" \
+              >> "$HISTORY_DIR/RELEASE_HISTORY.md"
+
+            compose ps || true
+
+            echo "========================================"
+            echo "ROLLBACK COMPLETED SUCCESSFULLY"
+            echo "RESTORED RELEASE: $PREVIOUS_TAG"
+            echo "========================================"
+
+            return 0
+
           }
 
+          # --------------------------------------------------
+          # Cleanup and failure handling
+          # --------------------------------------------------
+
           cleanup() {
+
             local rc=$?
 
             trap - EXIT
 
-            if [ "$rc" -ne 0 ] && [ "$MUTATED" -eq 1 ]; then
+            set +e
 
-              if [ "$BACKUP_READY" -eq 1 ]; then
+            if [ "$rc" -ne 0 ]; then
 
-                if rollback; then
-                  echo "Deployment failed; rollback succeeded."
+              echo "Deployment failed with exit code: $rc"
+
+              log_event "DEPLOYMENT_FAILED"
+
+              if [ "$MUTATED" -eq 1 ]; then
+
+                compose ps || true
+
+                if [ "$BACKUP_READY" -eq 1 ]; then
+
+                  if rollback; then
+
+                    echo "Deployment failed but previous release is restored."
+
+                  else
+
+                    log_event "ROLLBACK_FAILED"
+
+                    echo "CRITICAL: Automatic rollback failed."
+                    echo "Backup directory: $BACKUP"
+
+                  fi
+
                 else
-                  echo "CRITICAL: Automatic rollback failed."
-                  echo "Backup directory: $BACKUP"
+
+                  echo "First deployment failed."
+                  echo "No previous release exists."
+
+                  compose down --timeout 30 || true
+
+                  # Do not use down -v.
+                  # Preserve SQLite data.
+
+                  if ! docker container inspect \
+                    marine-intelligence-backend >/dev/null 2>&1 && \
+                     ! docker container inspect \
+                    marine-intelligence-frontend >/dev/null 2>&1; then
+
+                    rm -f "$APP_DIR/.env"
+                    rm -f "$APP_DIR/docker-compose.production.yml"
+
+                  fi
+
+                  log_event "FIRST_DEPLOYMENT_FAILED"
+
+                  echo "Persistent database volume retained."
+
                 fi
 
               else
 
-                echo "First deployment failed."
-
-                compose stop "${SERVICES[@]}" || true
-
-                echo "Application containers stopped."
-                echo "Persistent database volume retained."
+                echo "Production containers were not modified."
 
               fi
 
             fi
 
-            rm -rf "$STAGING" "$DOCKER_CONFIG"
+            rm -rf "$STAGING"
+            rm -rf "$DOCKER_CONFIG"
+
             rm -f "$APP_DIR/deployment.tar.gz"
 
+            if [ "$BACKUP_READY" -eq 0 ]; then
+              rm -rf "$BACKUP"
+            fi
+
             exit "$rc"
+
           }
 
           trap cleanup EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
 
-          tar -xzf deployment.tar.gz -C "$STAGING"
+          # --------------------------------------------------
+          # Extract deployment archive
+          # --------------------------------------------------
+
+          tar -xzf "$APP_DIR/deployment.tar.gz" \
+            -C "$STAGING"
 
           SHORT_SHA="$(cat "$STAGING/RELEASE_TAG")"
 
@@ -564,48 +843,119 @@ jobs:
             exit 1
           fi
 
-          echo "Deploying Marine Intelligence release: $SHORT_SHA"
+          echo "========================================"
+          echo "MARINE INTELLIGENCE DEPLOYMENT"
+          echo "Release: $SHORT_SHA"
+          echo "========================================"
+
+          log_event "DEPLOYMENT_STARTED"
 
           timeout 30s docker info >/dev/null
 
           docker compose version
 
           # --------------------------------------------------
-          # Preserve existing deployment configuration
+          # Initialize release history
           # --------------------------------------------------
 
-          if [ -f .env ] && \
-             [ -f docker-compose.production.yml ]; then
+          if [ ! -f "$HISTORY_DIR/RELEASE_HISTORY.md" ]; then
 
-            cp .env "$BACKUP/"
-            cp docker-compose.production.yml "$BACKUP/"
+            printf '%s\n' \
+              '# Marine Intelligence Release History' \
+              '' \
+              '| Timestamp | Image Tag | Status | Description |' \
+              '|---|---|---|---|' \
+              > "$HISTORY_DIR/RELEASE_HISTORY.md"
+
+          fi
+
+          # --------------------------------------------------
+          # Backup previous successful release
+          # --------------------------------------------------
+
+          if [ -s "$HISTORY_DIR/LAST_GOOD_TAG" ]; then
+
+            PREVIOUS_TAG="$(cat "$HISTORY_DIR/LAST_GOOD_TAG")"
+
+            if [[ ! "$PREVIOUS_TAG" =~ ^[a-f0-9]{7}$ ]]; then
+              echo "Invalid LAST_GOOD_TAG."
+              exit 1
+            fi
+
+            test -s "$APP_DIR/.env"
+            test -s "$APP_DIR/docker-compose.production.yml"
+
+            CURRENT_TAG="$(sed -n 's/^IMAGE_TAG=//p' "$APP_DIR/.env")"
+
+            if [ "$CURRENT_TAG" != "$PREVIOUS_TAG" ]; then
+              echo "Current environment does not match LAST_GOOD_TAG."
+              echo "Manual review required."
+              exit 1
+            fi
+
+            # Verify current running containers match
+            # the previous recorded release.
+
+            for service in backend frontend; do
+
+              RUNNING_IMAGE="$(docker inspect \
+                --format='{{.Config.Image}}' \
+                "marine-intelligence-$service")"
+
+              EXPECTED_IMAGE="bhiv/marine-intelligence-$service:$PREVIOUS_TAG"
+
+              if [ "$RUNNING_IMAGE" != "$EXPECTED_IMAGE" ]; then
+                echo "Existing container image does not match release history."
+                exit 1
+              fi
+
+            done
+
+            cp "$APP_DIR/.env" "$BACKUP/"
+
+            cp "$APP_DIR/docker-compose.production.yml" \
+              "$BACKUP/"
+
+            printf '%s\n' "$PREVIOUS_TAG" \
+              > "$BACKUP/RELEASE_TAG"
 
             chmod 600 "$BACKUP/.env"
 
             BACKUP_READY=1
 
-            echo "Previous deployment configuration backed up."
+            echo "Previous release backed up: $PREVIOUS_TAG"
 
           else
 
             echo "First-time deployment detected."
 
-            if docker container inspect marine-intelligence-backend \
-                 >/dev/null 2>&1 || \
-               docker container inspect marine-intelligence-frontend \
-                 >/dev/null 2>&1; then
+            if [ -e "$APP_DIR/.env" ] || \
+               [ -e "$APP_DIR/docker-compose.production.yml" ]; then
 
-              echo "Existing containers detected without release configuration."
-              echo "Manual review required before deployment."
+              echo "Existing deployment configuration has no LAST_GOOD_TAG."
+              echo "Manual review required."
               exit 1
 
             fi
 
-            if ss -H -ltn \
-                '( sport = :8038 or sport = :8092 )' \
-                | grep -q .; then
+            for container in "${CONTAINERS[@]}"; do
 
-              echo "Required VM ports are already occupied."
+              if docker container inspect "$container" \
+                >/dev/null 2>&1; then
+
+                echo "Existing container detected: $container"
+                echo "Manual review required."
+                exit 1
+
+              fi
+
+            done
+
+            if ss -H -ltn \
+              '( sport = :8038 or sport = :8092 )' \
+              | grep -q .; then
+
+              echo "Required VM ports are occupied."
               exit 1
 
             fi
@@ -625,27 +975,30 @@ jobs:
           rm -f "$STAGING/.docker-password"
 
           # --------------------------------------------------
-          # Pull Docker images
+          # Ensure rollback images are available
+          # before modifying production
           # --------------------------------------------------
 
-          pull_with_retry() {
-            local image="$1"
-            local attempt
+          if [ "$BACKUP_READY" -eq 1 ]; then
 
-            for attempt in 1 2 3 4 5; do
+            for service in backend frontend; do
 
-              echo "Pulling $image - attempt $attempt"
+              IMAGE="bhiv/marine-intelligence-$service:$PREVIOUS_TAG"
 
-              if timeout 180s docker pull "$image"; then
-                return 0
+              if ! docker image inspect "$IMAGE" \
+                >/dev/null 2>&1; then
+
+                pull_with_retry "$IMAGE"
+
               fi
-
-              sleep 15
 
             done
 
-            return 1
-          }
+          fi
+
+          # --------------------------------------------------
+          # Pull new production images
+          # --------------------------------------------------
 
           pull_with_retry \
             "bhiv/marine-intelligence-backend:$SHORT_SHA"
@@ -665,12 +1018,13 @@ jobs:
             config --quiet
 
           # --------------------------------------------------
-          # Deploy application
+          # Production changes begin here
           # --------------------------------------------------
 
           MUTATED=1
 
-          cp "$STAGING/.env" "$APP_DIR/.env"
+          cp "$STAGING/.env" \
+            "$APP_DIR/.env"
 
           cp "$STAGING/docker-compose.production.yml" \
             "$APP_DIR/docker-compose.production.yml"
@@ -679,31 +1033,37 @@ jobs:
 
           compose config --quiet
 
+          echo "Starting Marine Intelligence containers."
+
           compose up -d \
             --no-build \
             --pull never \
             --force-recreate \
             "${SERVICES[@]}"
 
-          echo "Waiting for application health."
+          # --------------------------------------------------
+          # Verify deployment health
+          # --------------------------------------------------
 
           health_check
 
           # --------------------------------------------------
-          # Verify Nginx configuration
+          # Verify Nginx
           # --------------------------------------------------
 
           compose exec -T marine-frontend nginx -t
 
           # --------------------------------------------------
-          # Verify application endpoints
+          # Verify backend and reverse proxy
           # --------------------------------------------------
 
           curl -fsS --max-time 15 \
-            http://127.0.0.1:8038/openapi.json >/dev/null
+            http://127.0.0.1:8038/openapi.json \
+            >/dev/null
 
           curl -fsS --max-time 15 \
-            http://127.0.0.1:8092/openapi.json >/dev/null
+            http://127.0.0.1:8092/openapi.json \
+            >/dev/null
 
           echo "Backend and reverse proxy verified."
 
@@ -712,44 +1072,59 @@ jobs:
           # --------------------------------------------------
 
           docker volume inspect \
-            marine_intelligence_database >/dev/null
+            marine_intelligence_database \
+            >/dev/null
 
           echo "Persistent database volume verified."
+
+          # --------------------------------------------------
+          # Verify deployed image tags
+          # --------------------------------------------------
+
+          for service in backend frontend; do
+
+            RUNNING_IMAGE="$(docker inspect \
+              --format='{{.Config.Image}}' \
+              "marine-intelligence-$service")"
+
+            EXPECTED_IMAGE="bhiv/marine-intelligence-$service:$SHORT_SHA"
+
+            if [ "$RUNNING_IMAGE" != "$EXPECTED_IMAGE" ]; then
+              echo "Unexpected running image: $service"
+              exit 1
+            fi
+
+            echo "$service image verified."
+
+          done
 
           # --------------------------------------------------
           # Record successful deployment
           # --------------------------------------------------
 
-          printf '%s\n' "$SHORT_SHA" \
-            > release_history/LAST_GOOD_TAG.tmp
-
-          mv release_history/LAST_GOOD_TAG.tmp \
-            release_history/LAST_GOOD_TAG
-
-          if [ ! -f release_history/RELEASE_HISTORY.md ]; then
-
-            printf '%s\n' \
-              '# Marine Intelligence Release History' \
-              '' \
-              '| Timestamp | Image Tag | Status | Description |' \
-              '|---|---|---|---|' \
-              > release_history/RELEASE_HISTORY.md
-
-          fi
-
           printf '| %s | %s | SUCCESS | Application deployed |\n' \
             "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
             "$SHORT_SHA" \
-            >> release_history/RELEASE_HISTORY.md
+            >> "$HISTORY_DIR/RELEASE_HISTORY.md"
+
+          log_event "DEPLOYMENT_SUCCESS"
+
+          printf '%s\n' "$SHORT_SHA" \
+            > "$HISTORY_DIR/LAST_GOOD_TAG.tmp"
+
+          mv "$HISTORY_DIR/LAST_GOOD_TAG.tmp" \
+            "$HISTORY_DIR/LAST_GOOD_TAG"
 
           MUTATED=0
 
-          compose ps
+          compose ps || true
 
-          echo "Marine Intelligence deployment completed successfully."
-
+          echo "========================================"
+          echo "DEPLOYMENT COMPLETED SUCCESSFULLY"
+          echo "Release: $SHORT_SHA"
           echo "Backend port: 8038"
           echo "Frontend port: 8092"
+          echo "========================================"
 
           BASH
 
@@ -757,9 +1132,20 @@ jobs:
 
           bash -n deploy-remote.sh
 
-      # ------------------------------------------------------
-      # Transfer deployment files to VM
-      # ------------------------------------------------------
+      # ======================================================
+      # TRANSFER DEPLOYMENT FILES
+      # ======================================================
+
+      - name: Prepare VM deployment directory
+        run: |
+          set -euo pipefail
+
+          export SSHPASS="$VM_PASSWORD"
+
+          sshpass -e ssh \
+            -F "$HOME/.ssh/marine_config" \
+            marine-production \
+            'umask 077; mkdir -p "$HOME/MARINE_INTELLIGENCE/release_history"; chmod 700 "$HOME/MARINE_INTELLIGENCE"'
 
       - name: Upload deployment files to VM
         run: |
@@ -767,22 +1153,15 @@ jobs:
 
           export SSHPASS="$VM_PASSWORD"
 
-          sshpass -e ssh \
-            -p "$VM_PORT" \
-            -o StrictHostKeyChecking=yes \
-            -o ConnectTimeout=30 \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=10 \
-            "$VM_USERNAME@$VM_IP" \
-            'umask 077; mkdir -p "$HOME/MARINE_INTELLIGENCE/release_history"; chmod 700 "$HOME/MARINE_INTELLIGENCE"'
-
           sshpass -e scp \
-            -P "$VM_PORT" \
-            -o StrictHostKeyChecking=yes \
-            -o ConnectTimeout=30 \
+            -F "$HOME/.ssh/marine_config" \
             deployment.tar.gz \
             deploy-remote.sh \
-            "$VM_USERNAME@$VM_IP:MARINE_INTELLIGENCE/"
+            marine-production:MARINE_INTELLIGENCE/
+
+      # ======================================================
+      # EXECUTE DEPLOYMENT
+      # ======================================================
 
       - name: Deploy Marine Intelligence to VM
         run: |
@@ -791,19 +1170,16 @@ jobs:
           export SSHPASS="$VM_PASSWORD"
 
           sshpass -e ssh \
-            -p "$VM_PORT" \
-            -o StrictHostKeyChecking=yes \
-            -o ConnectTimeout=30 \
-            -o ServerAliveInterval=30 \
-            -o ServerAliveCountMax=10 \
-            "$VM_USERNAME@$VM_IP" \
+            -F "$HOME/.ssh/marine_config" \
+            marine-production \
             'bash "$HOME/MARINE_INTELLIGENCE/deploy-remote.sh"'
 
-      # ------------------------------------------------------
-      # Deployment summary
-      # ------------------------------------------------------
+      # ======================================================
+      # DEPLOYMENT SUMMARY
+      # ======================================================
 
-      - name: Deployment summary
+      - name: Deployment success summary
+        if: success()
         run: |
           {
             echo "## Marine Intelligence Deployment"
@@ -816,9 +1192,26 @@ jobs:
             echo "- Frontend port: 8092"
             echo "- Frontend: http://$VM_IP:8092"
             echo "- Backend: http://$VM_IP:8038"
-            echo "- Deployment type: Test"
+            echo "- Automatic rollback: Enabled"
             echo "- Status: Successful"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Deployment failure summary
+        if: failure()
+        run: |
+          {
+            echo "## Marine Intelligence Deployment Failed"
+            echo ""
+            echo "- Release: $SHORT_SHA"
+            echo "- Status: Failed"
+            echo "- Rollback: Attempted if deployment changed an existing successful release"
+            echo "- Review remote deployment logs for rollback result"
+            echo "- Persistent database volume is not deleted"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ======================================================
+      # CLEANUP
+      # ======================================================
 
       - name: Cleanup sensitive deployment files
         if: always()
@@ -829,3 +1222,7 @@ jobs:
             deployment.tar.gz \
             deploy-remote.sh \
             docker-compose.production.yml
+
+          rm -f \
+            "$HOME/.ssh/marine_config" \
+            "$HOME/.ssh/marine_known_hosts"
