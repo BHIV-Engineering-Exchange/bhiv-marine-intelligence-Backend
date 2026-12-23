@@ -17,7 +17,7 @@ env:
   API_IMAGE: bhiv/marine-intelligence-backend
   FRONTEND_IMAGE: bhiv/marine-intelligence-frontend
   BACKEND_PORT: "8038"
-  FRONTEND_PORT: "8092"
+  FRONTEND_PORT: "8095"
 
 jobs:
 
@@ -76,7 +76,7 @@ jobs:
           VITE_MMR_API_BASE_URL=/
           IMAGE_TAG=${GITHUB_SHA::7}
           BACKEND_PORT=8038
-          FRONTEND_PORT=8092
+          FRONTEND_PORT=8095
           EOF
 
           chmod 600 .env
@@ -360,7 +360,7 @@ jobs:
           cat >> .env <<EOF
           DATABASE_PATH=/app/data/marine_intelligence.db
           BACKEND_PORT=8038
-          FRONTEND_PORT=8092
+          FRONTEND_PORT=8095
           VITE_MMR_API_BASE_URL=${VITE_MMR_API_BASE_URL:-/}
           EOF
 
@@ -408,7 +408,7 @@ jobs:
           if values.get("BACKEND_PORT") != "8038":
               raise SystemExit("Invalid backend port.")
 
-          if values.get("FRONTEND_PORT") != "8092":
+          if values.get("FRONTEND_PORT") != "8095":
               raise SystemExit("Invalid frontend port.")
 
           if not re.fullmatch(
@@ -622,11 +622,11 @@ jobs:
                  curl -fsS --max-time 10 \
                    http://127.0.0.1:8038/health >/dev/null && \
                  curl -fsS --max-time 10 \
-                   http://127.0.0.1:8092/health >/dev/null && \
+                   http://127.0.0.1:8095/health >/dev/null && \
                  curl -fsS --max-time 10 \
-                   http://127.0.0.1:8092/nginx-health >/dev/null && \
+                   http://127.0.0.1:8095/nginx-health >/dev/null && \
                  curl -fsS --max-time 10 \
-                   http://127.0.0.1:8092/ >/dev/null; then
+                   http://127.0.0.1:8095/ >/dev/null; then
 
                 echo "Application health checks passed."
 
@@ -952,7 +952,7 @@ jobs:
             done
 
             if ss -H -ltn \
-              '( sport = :8038 or sport = :8092 )' \
+              '( sport = :8038 or sport = :8095 )' \
               | grep -q .; then
 
               echo "Required VM ports are occupied."
@@ -1062,7 +1062,7 @@ jobs:
             >/dev/null
 
           curl -fsS --max-time 15 \
-            http://127.0.0.1:8092/openapi.json \
+            http://127.0.0.1:8095/openapi.json \
             >/dev/null
 
           echo "Backend and reverse proxy verified."
@@ -1123,7 +1123,7 @@ jobs:
           echo "DEPLOYMENT COMPLETED SUCCESSFULLY"
           echo "Release: $SHORT_SHA"
           echo "Backend port: 8038"
-          echo "Frontend port: 8092"
+          echo "Frontend port: 8095"
           echo "========================================"
 
           BASH
@@ -1189,8 +1189,8 @@ jobs:
             echo "- Frontend: React + Nginx"
             echo "- Database: Persistent SQLite"
             echo "- Backend port: 8038"
-            echo "- Frontend port: 8092"
-            echo "- Frontend: http://$VM_IP:8092"
+            echo "- Frontend port: 8095"
+            echo "- Frontend: http://$VM_IP:8095"
             echo "- Backend: http://$VM_IP:8038"
             echo "- Automatic rollback: Enabled"
             echo "- Status: Successful"
