@@ -235,7 +235,6 @@ jobs:
       VM_USERNAME: ${{ secrets.VM_USERNAME }}
       VM_PASSWORD: ${{ secrets.VM_PASSWORD }}
       VM_APP_DIR: ${{ secrets.VM_APP_DIR }}
-      VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
 
       MARINE_ENV_FILE: ${{ secrets.MARINE_ENV_FILE }}
 
@@ -265,7 +264,6 @@ jobs:
             VM_USERNAME \
             VM_PASSWORD \
             VM_APP_DIR \
-            VM_SSH_KNOWN_HOSTS \
             MARINE_ENV_FILE
           do
             if [ -z "${!name:-}" ]; then
@@ -281,18 +279,7 @@ jobs:
 
           echo "Production secrets validated."
 
-      - name: Configure SSH host verification
-        run: |
-          set -euo pipefail
-
-          mkdir -p ~/.ssh
-          chmod 700 ~/.ssh
-
-          printf '%s\n' "$VM_SSH_KNOWN_HOSTS" \
-            > ~/.ssh/known_hosts
-
-          chmod 600 ~/.ssh/known_hosts
-
+     
       - name: Create production environment
         run: |
           set -euo pipefail
