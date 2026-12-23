@@ -1,17 +1,17 @@
 services:
 
-  # ============================================================
+  # ==========================================================
   # MARINE INTELLIGENCE BACKEND
-  # ============================================================
+  # ==========================================================
 
   marine-backend:
     image: bhiv/marine-intelligence-backend:${IMAGE_TAG:-latest}
 
+    container_name: marine-intelligence-backend
+
     build:
       context: .
       dockerfile: Dockerfile.backend
-
-    container_name: marine-intelligence-backend
 
     restart: unless-stopped
 
@@ -20,7 +20,6 @@ services:
 
     environment:
       DATABASE_PATH: /app/data/marine_intelligence.db
-      PYTHONUNBUFFERED: "1"
 
     ports:
       - "${BACKEND_PORT:-8038}:8000"
@@ -32,10 +31,14 @@ services:
       - marine_network
 
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
       interval: 30s
-      timeout: 5s
-      retries: 3
+      timeout: 10s
+      retries: 5
       start_period: 60s
 
     logging:
@@ -44,20 +47,21 @@ services:
         max-size: "10m"
         max-file: "3"
 
-  # ============================================================
+
+  # ==========================================================
   # MARINE INTELLIGENCE FRONTEND
-  # ============================================================
+  # ==========================================================
 
   marine-frontend:
     image: bhiv/marine-intelligence-frontend:${IMAGE_TAG:-latest}
+
+    container_name: marine-intelligence-frontend
 
     build:
       context: .
       dockerfile: Dockerfile.frontend
       args:
         VITE_MMR_API_BASE_URL: ${VITE_MMR_API_BASE_URL:-/}
-
-    container_name: marine-intelligence-frontend
 
     restart: unless-stopped
 
@@ -72,11 +76,17 @@ services:
       - marine_network
 
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/nginx-health"]
+      test:
+        - CMD
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1/nginx-health
       interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
 
     logging:
       driver: json-file
@@ -84,19 +94,24 @@ services:
         max-size: "10m"
         max-file: "3"
 
+
 # ============================================================
 # PERSISTENT STORAGE
 # ============================================================
 
 volumes:
+
   marine_database:
     name: marine_intelligence_database
+    driver: local
+
 
 # ============================================================
 # NETWORK
 # ============================================================
 
 networks:
+
   marine_network:
     name: marine_intelligence_network
     driver: bridge
