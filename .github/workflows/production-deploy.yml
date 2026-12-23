@@ -1,0 +1,844 @@
+name: Marine Intelligence Production Infrastructure CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: marine-intelligence-production
+  cancel-in-progress: false
+
+env:
+  API_IMAGE: bhiv/marine-intelligence-backend
+  FRONTEND_IMAGE: bhiv/marine-intelligence-frontend
+  BACKEND_PORT: "8038"
+  FRONTEND_PORT: "8092"
+
+jobs:
+
+  # ==========================================================
+  # 1. VALIDATION
+  # ==========================================================
+
+  validate:
+    name: Validate deployment configuration
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Validate required deployment files
+        run: |
+          set -euo pipefail
+
+          test -f Dockerfile.backend
+          test -f Dockerfile.frontend
+          test -f docker-compose.yml
+          test -f nginx.conf
+          test -f .dockerignore
+          test -f requirements.txt
+          test -f backend/main.py
+          test -f frontend/package.json
+          test -f frontend/package-lock.json
+
+          echo "Required deployment files are present."
+
+      - name: Create validation environment
+        run: |
+          set -euo pipefail
+          umask 077
+
+          cat > .env <<EOF
+          AUTH_SECRET_KEY=$(openssl rand -hex 32)
+          DATABASE_PATH=/app/data/marine_intelligence.db
+          VITE_MMR_API_BASE_URL=/
+          IMAGE_TAG=${GITHUB_SHA::7}
+          BACKEND_PORT=8038
+          FRONTEND_PORT=8092
+          EOF
+
+          chmod 600 .env
+
+      - name: Validate Docker Compose
+        run: |
+          set -euo pipefail
+
+          docker compose \
+            --env-file .env \
+            -f docker-compose.yml \
+            config --quiet
+
+          echo "Docker Compose validation passed."
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Validate backend Python
+        run: |
+          python -m compileall -q backend
+          echo "Python compilation passed."
+
+      - name: Backend security scan
+        run: |
+          python -m pip install bandit pip-audit
+
+          bandit -r backend -ll -ii
+
+      - name: Python dependency audit
+        run: |
+          pip-audit -r requirements.txt || true
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Frontend dependency security scan
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Validate frontend build
+        working-directory: frontend
+        env:
+          VITE_MMR_API_BASE_URL: ${{ vars.VITE_MMR_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+
+          export VITE_MMR_API_BASE_URL="${VITE_MMR_API_BASE_URL:-/}"
+
+          npm run build
+
+          test -f dist/index.html
+
+          echo "Frontend build passed."
+
+      - name: Cleanup validation environment
+        if: always()
+        run: rm -f .env
+
+
+  # ==========================================================
+  # 2. BUILD AND PUSH DOCKER IMAGES
+  # ==========================================================
+
+  build:
+    name: Build and push production images
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 60
+
+    outputs:
+      sha_short: ${{ steps.vars.outputs.sha_short }}
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set release tag
+        id: vars
+        run: |
+          echo "sha_short=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Build and push backend
+        run: |
+          set -euo pipefail
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            --provenance=false \
+            --sbom=false \
+            --tag "${{ env.API_IMAGE }}:${{ steps.vars.outputs.sha_short }}" \
+            --tag "${{ env.API_IMAGE }}:latest" \
+            -f Dockerfile.backend \
+            .
+
+      - name: Build and push frontend
+        env:
+          VITE_MMR_API_BASE_URL: ${{ vars.VITE_MMR_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+
+          API_BASE="${VITE_MMR_API_BASE_URL:-/}"
+
+          if echo "$API_BASE" | grep -Eq 'localhost|127\.0\.0\.1'; then
+            echo "::error::Invalid production frontend API URL."
+            exit 1
+          fi
+
+          docker buildx build \
+            --platform linux/amd64 \
+            --push \
+            --provenance=false \
+            --sbom=false \
+            --build-arg VITE_MMR_API_BASE_URL="$API_BASE" \
+            --tag "${{ env.FRONTEND_IMAGE }}:${{ steps.vars.outputs.sha_short }}" \
+            --tag "${{ env.FRONTEND_IMAGE }}:latest" \
+            -f Dockerfile.frontend \
+            .
+
+      - name: Docker logout
+        if: always()
+        run: docker logout || true
+
+
+  # ==========================================================
+  # 3. DEPLOY TO VM
+  # ==========================================================
+
+  deploy:
+    name: Deploy Marine Intelligence to VM
+    runs-on: ubuntu-latest
+    needs: build
+    environment: production
+    timeout-minutes: 45
+
+    env:
+      DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+      DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+
+      VM_IP: ${{ secrets.VM_IP }}
+      VM_PORT: ${{ secrets.VM_PORT }}
+      VM_USERNAME: ${{ secrets.VM_USERNAME }}
+      VM_PASSWORD: ${{ secrets.VM_PASSWORD }}
+      VM_APP_DIR: ${{ secrets.VM_APP_DIR }}
+      VM_SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
+
+      MARINE_ENV_FILE: ${{ secrets.MARINE_ENV_FILE }}
+
+      VITE_MMR_API_BASE_URL: ${{ vars.VITE_MMR_API_BASE_URL }}
+
+      SHORT_SHA: ${{ needs.build.outputs.sha_short }}
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install deployment tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sshpass
+
+      - name: Validate production secrets
+        run: |
+          set -euo pipefail
+
+          for name in \
+            DOCKER_USERNAME \
+            DOCKER_PASSWORD \
+            VM_IP \
+            VM_PORT \
+            VM_USERNAME \
+            VM_PASSWORD \
+            VM_APP_DIR \
+            VM_SSH_KNOWN_HOSTS \
+            MARINE_ENV_FILE
+          do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing GitHub secret: $name"
+              exit 1
+            fi
+          done
+
+          if [ "$VM_APP_DIR" != "MARINE_INTELLIGENCE" ]; then
+            echo "::error::VM_APP_DIR must be MARINE_INTELLIGENCE."
+            exit 1
+          fi
+
+          echo "Production secrets validated."
+
+      - name: Configure SSH host verification
+        run: |
+          set -euo pipefail
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$VM_SSH_KNOWN_HOSTS" \
+            > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Create production environment
+        run: |
+          set -euo pipefail
+          umask 077
+
+          printf '%s\n' "$MARINE_ENV_FILE" \
+            | sed 's/\r$//' \
+            | sed -E '/^(IMAGE_TAG|BACKEND_PORT|FRONTEND_PORT|DATABASE_PATH|VITE_MMR_API_BASE_URL)=/d' \
+            > .env
+
+          printf '\nIMAGE_TAG=%s\n' "$SHORT_SHA" >> .env
+
+          cat >> .env <<EOF
+          DATABASE_PATH=/app/data/marine_intelligence.db
+          BACKEND_PORT=8038
+          FRONTEND_PORT=8092
+          VITE_MMR_API_BASE_URL=${VITE_MMR_API_BASE_URL:-/}
+          EOF
+
+          chmod 600 .env
+
+          test -s .env
+
+      - name: Validate production environment
+        run: |
+          python3 <<'PY'
+          import re
+          from pathlib import Path
+
+          values = {}
+
+          for line in Path(".env").read_text().splitlines():
+              line = line.strip()
+
+              if not line or line.startswith("#") or "=" not in line:
+                  continue
+
+              key, value = line.split("=", 1)
+
+              if key.strip() in values:
+                  raise SystemExit(f"Duplicate variable: {key}")
+
+              values[key.strip()] = value.strip()
+
+          secret = values.get("AUTH_SECRET_KEY", "")
+
+          if not re.fullmatch(r"[a-fA-F0-9]{64}", secret):
+              raise SystemExit(
+                  "AUTH_SECRET_KEY must be a 64-character hexadecimal key."
+              )
+
+          if values.get("DATABASE_PATH") != "/app/data/marine_intelligence.db":
+              raise SystemExit("Invalid database path.")
+
+          if values.get("BACKEND_PORT") != "8038":
+              raise SystemExit("Invalid backend port.")
+
+          if values.get("FRONTEND_PORT") != "8092":
+              raise SystemExit("Invalid frontend port.")
+
+          print("Production environment validated.")
+          PY
+
+      - name: Generate production Compose file
+        run: |
+          set -euo pipefail
+
+          # Remove local build configuration.
+          # Production VM must pull prebuilt Docker Hub images.
+
+          python3 -m pip install --quiet pyyaml
+
+          python3 <<'PY'
+          import yaml
+          from pathlib import Path
+
+          source = Path("docker-compose.yml")
+
+          config = yaml.safe_load(source.read_text())
+
+          for service in config["services"].values():
+              service.pop("build", None)
+
+          Path("docker-compose.production.yml").write_text(
+              yaml.safe_dump(config, sort_keys=False)
+          )
+
+          print("Production Compose file generated.")
+          PY
+
+          docker compose \
+            --env-file .env \
+            -f docker-compose.production.yml \
+            config --quiet
+
+      # ------------------------------------------------------
+      # Package deployment files
+      # ------------------------------------------------------
+
+      - name: Create deployment archive
+        run: |
+          set -euo pipefail
+          umask 077
+
+          mkdir -p deployment
+
+          cp docker-compose.production.yml deployment/
+          cp .env deployment/
+
+          printf '%s\n' "$SHORT_SHA" \
+            > deployment/RELEASE_TAG
+
+          printf '%s' "$DOCKER_USERNAME" \
+            > deployment/.docker-username
+
+          printf '%s' "$DOCKER_PASSWORD" \
+            > deployment/.docker-password
+
+          tar -czf deployment.tar.gz -C deployment .
+
+          chmod 600 deployment.tar.gz
+
+      # ------------------------------------------------------
+      # Prepare remote deployment script
+      # ------------------------------------------------------
+
+      - name: Create remote deployment script
+        run: |
+          cat > deploy-remote.sh <<'BASH'
+          #!/usr/bin/env bash
+
+          set -Eeuo pipefail
+          umask 077
+
+          APP_DIR="$HOME/MARINE_INTELLIGENCE"
+
+          mkdir -p "$APP_DIR/release_history"
+
+          cd "$APP_DIR"
+
+          exec 9>release_history/.deploy.lock
+          flock -w 60 9
+
+          STAGING="$(mktemp -d "$APP_DIR/.deploy-stage.XXXXXX")"
+          BACKUP="$(mktemp -d "$APP_DIR/release_history/backup.XXXXXX")"
+          DOCKER_CONFIG="$(mktemp -d)"
+
+          export DOCKER_CONFIG
+
+          MUTATED=0
+          BACKUP_READY=0
+
+          SERVICES=(
+            marine-backend
+            marine-frontend
+          )
+
+          compose() {
+            docker compose \
+              --project-name marine-intelligence \
+              --project-directory "$APP_DIR" \
+              --env-file "$APP_DIR/.env" \
+              -f "$APP_DIR/docker-compose.production.yml" \
+              "$@"
+          }
+
+          health_check() {
+            local attempt container status healthy
+
+            for attempt in $(seq 1 36); do
+
+              healthy=1
+
+              for container in \
+                marine-intelligence-backend \
+                marine-intelligence-frontend
+              do
+
+                status="$(docker inspect \
+                  --format='{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+                  "$container" 2>/dev/null || true)"
+
+                printf '%s=%s\n' "$container" "${status:-missing}"
+
+                if [ "$status" != "healthy" ]; then
+                  healthy=0
+                fi
+
+              done
+
+              if [ "$healthy" -eq 1 ] && \
+                 curl -fsS --max-time 10 \
+                   http://127.0.0.1:8038/health >/dev/null && \
+                 curl -fsS --max-time 10 \
+                   http://127.0.0.1:8092/health >/dev/null && \
+                 curl -fsS --max-time 10 \
+                   http://127.0.0.1:8092/nginx-health >/dev/null && \
+                 curl -fsS --max-time 10 \
+                   http://127.0.0.1:8092/ >/dev/null; then
+
+                return 0
+
+              fi
+
+              sleep 10
+
+            done
+
+            return 1
+          }
+
+          rollback() {
+            echo "Restoring previous Marine Intelligence release."
+
+            cp "$BACKUP/.env" "$APP_DIR/.env" || return 1
+
+            cp "$BACKUP/docker-compose.production.yml" \
+              "$APP_DIR/docker-compose.production.yml" || return 1
+
+            chmod 600 "$APP_DIR/.env" || return 1
+
+            compose config --quiet || return 1
+
+            compose up -d \
+              --no-build \
+              --pull never \
+              --force-recreate \
+              "${SERVICES[@]}" || return 1
+
+            health_check || return 1
+
+            printf '%s | ROLLBACK_SUCCESS\n' \
+              "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+              >> release_history/DEPLOYMENT_EVENTS.log
+
+            echo "Previous application release restored."
+          }
+
+          cleanup() {
+            local rc=$?
+
+            trap - EXIT
+
+            if [ "$rc" -ne 0 ] && [ "$MUTATED" -eq 1 ]; then
+
+              if [ "$BACKUP_READY" -eq 1 ]; then
+
+                if rollback; then
+                  echo "Deployment failed; rollback succeeded."
+                else
+                  echo "CRITICAL: Automatic rollback failed."
+                  echo "Backup directory: $BACKUP"
+                fi
+
+              else
+
+                echo "First deployment failed."
+
+                compose stop "${SERVICES[@]}" || true
+
+                echo "Application containers stopped."
+                echo "Persistent database volume retained."
+
+              fi
+
+            fi
+
+            rm -rf "$STAGING" "$DOCKER_CONFIG"
+            rm -f "$APP_DIR/deployment.tar.gz"
+
+            exit "$rc"
+          }
+
+          trap cleanup EXIT
+
+          tar -xzf deployment.tar.gz -C "$STAGING"
+
+          SHORT_SHA="$(cat "$STAGING/RELEASE_TAG")"
+
+          if [[ ! "$SHORT_SHA" =~ ^[a-f0-9]{7}$ ]]; then
+            echo "Invalid release tag."
+            exit 1
+          fi
+
+          echo "Deploying Marine Intelligence release: $SHORT_SHA"
+
+          timeout 30s docker info >/dev/null
+
+          docker compose version
+
+          # --------------------------------------------------
+          # Preserve existing deployment configuration
+          # --------------------------------------------------
+
+          if [ -f .env ] && \
+             [ -f docker-compose.production.yml ]; then
+
+            cp .env "$BACKUP/"
+            cp docker-compose.production.yml "$BACKUP/"
+
+            chmod 600 "$BACKUP/.env"
+
+            BACKUP_READY=1
+
+            echo "Previous deployment configuration backed up."
+
+          else
+
+            echo "First-time deployment detected."
+
+            if docker container inspect marine-intelligence-backend \
+                 >/dev/null 2>&1 || \
+               docker container inspect marine-intelligence-frontend \
+                 >/dev/null 2>&1; then
+
+              echo "Existing containers detected without release configuration."
+              echo "Manual review required before deployment."
+              exit 1
+
+            fi
+
+            if ss -H -ltn \
+                '( sport = :8038 or sport = :8092 )' \
+                | grep -q .; then
+
+              echo "Required VM ports are already occupied."
+              exit 1
+
+            fi
+
+          fi
+
+          # --------------------------------------------------
+          # Docker Hub authentication
+          # --------------------------------------------------
+
+          timeout 90s docker login \
+            --username "$(cat "$STAGING/.docker-username")" \
+            --password-stdin \
+            < "$STAGING/.docker-password"
+
+          rm -f "$STAGING/.docker-username"
+          rm -f "$STAGING/.docker-password"
+
+          # --------------------------------------------------
+          # Pull Docker images
+          # --------------------------------------------------
+
+          pull_with_retry() {
+            local image="$1"
+            local attempt
+
+            for attempt in 1 2 3 4 5; do
+
+              echo "Pulling $image - attempt $attempt"
+
+              if timeout 180s docker pull "$image"; then
+                return 0
+              fi
+
+              sleep 15
+
+            done
+
+            return 1
+          }
+
+          pull_with_retry \
+            "bhiv/marine-intelligence-backend:$SHORT_SHA"
+
+          pull_with_retry \
+            "bhiv/marine-intelligence-frontend:$SHORT_SHA"
+
+          # --------------------------------------------------
+          # Validate candidate configuration
+          # --------------------------------------------------
+
+          docker compose \
+            --project-name marine-intelligence \
+            --project-directory "$STAGING" \
+            --env-file "$STAGING/.env" \
+            -f "$STAGING/docker-compose.production.yml" \
+            config --quiet
+
+          # --------------------------------------------------
+          # Deploy application
+          # --------------------------------------------------
+
+          MUTATED=1
+
+          cp "$STAGING/.env" "$APP_DIR/.env"
+
+          cp "$STAGING/docker-compose.production.yml" \
+            "$APP_DIR/docker-compose.production.yml"
+
+          chmod 600 "$APP_DIR/.env"
+
+          compose config --quiet
+
+          compose up -d \
+            --no-build \
+            --pull never \
+            --force-recreate \
+            "${SERVICES[@]}"
+
+          echo "Waiting for application health."
+
+          health_check
+
+          # --------------------------------------------------
+          # Verify Nginx configuration
+          # --------------------------------------------------
+
+          compose exec -T marine-frontend nginx -t
+
+          # --------------------------------------------------
+          # Verify application endpoints
+          # --------------------------------------------------
+
+          curl -fsS --max-time 15 \
+            http://127.0.0.1:8038/openapi.json >/dev/null
+
+          curl -fsS --max-time 15 \
+            http://127.0.0.1:8092/openapi.json >/dev/null
+
+          echo "Backend and reverse proxy verified."
+
+          # --------------------------------------------------
+          # Verify persistent database volume
+          # --------------------------------------------------
+
+          docker volume inspect \
+            marine_intelligence_database >/dev/null
+
+          echo "Persistent database volume verified."
+
+          # --------------------------------------------------
+          # Record successful deployment
+          # --------------------------------------------------
+
+          printf '%s\n' "$SHORT_SHA" \
+            > release_history/LAST_GOOD_TAG.tmp
+
+          mv release_history/LAST_GOOD_TAG.tmp \
+            release_history/LAST_GOOD_TAG
+
+          if [ ! -f release_history/RELEASE_HISTORY.md ]; then
+
+            printf '%s\n' \
+              '# Marine Intelligence Release History' \
+              '' \
+              '| Timestamp | Image Tag | Status | Description |' \
+              '|---|---|---|---|' \
+              > release_history/RELEASE_HISTORY.md
+
+          fi
+
+          printf '| %s | %s | SUCCESS | Application deployed |\n' \
+            "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" \
+            "$SHORT_SHA" \
+            >> release_history/RELEASE_HISTORY.md
+
+          MUTATED=0
+
+          compose ps
+
+          echo "Marine Intelligence deployment completed successfully."
+
+          echo "Backend port: 8038"
+          echo "Frontend port: 8092"
+
+          BASH
+
+          chmod 700 deploy-remote.sh
+
+          bash -n deploy-remote.sh
+
+      # ------------------------------------------------------
+      # Transfer deployment files to VM
+      # ------------------------------------------------------
+
+      - name: Upload deployment files to VM
+        run: |
+          set -euo pipefail
+
+          export SSHPASS="$VM_PASSWORD"
+
+          sshpass -e ssh \
+            -p "$VM_PORT" \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=30 \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "$VM_USERNAME@$VM_IP" \
+            'umask 077; mkdir -p "$HOME/MARINE_INTELLIGENCE/release_history"; chmod 700 "$HOME/MARINE_INTELLIGENCE"'
+
+          sshpass -e scp \
+            -P "$VM_PORT" \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=30 \
+            deployment.tar.gz \
+            deploy-remote.sh \
+            "$VM_USERNAME@$VM_IP:MARINE_INTELLIGENCE/"
+
+      - name: Deploy Marine Intelligence to VM
+        run: |
+          set -euo pipefail
+
+          export SSHPASS="$VM_PASSWORD"
+
+          sshpass -e ssh \
+            -p "$VM_PORT" \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=30 \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=10 \
+            "$VM_USERNAME@$VM_IP" \
+            'bash "$HOME/MARINE_INTELLIGENCE/deploy-remote.sh"'
+
+      # ------------------------------------------------------
+      # Deployment summary
+      # ------------------------------------------------------
+
+      - name: Deployment summary
+        run: |
+          {
+            echo "## Marine Intelligence Deployment"
+            echo ""
+            echo "- Release: $SHORT_SHA"
+            echo "- Backend: FastAPI"
+            echo "- Frontend: React + Nginx"
+            echo "- Database: Persistent SQLite"
+            echo "- Backend port: 8038"
+            echo "- Frontend port: 8092"
+            echo "- Frontend: http://$VM_IP:8092"
+            echo "- Backend: http://$VM_IP:8038"
+            echo "- Deployment type: Test"
+            echo "- Status: Successful"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup sensitive deployment files
+        if: always()
+        run: |
+          rm -rf \
+            .env \
+            deployment \
+            deployment.tar.gz \
+            deploy-remote.sh \
+            docker-compose.production.yml
