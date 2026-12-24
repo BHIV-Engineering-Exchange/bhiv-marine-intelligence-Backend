@@ -66,9 +66,6 @@ export async function registerUser(email, password, name = '') {
     email: email.trim().toLowerCase(),
     password,
   };
-  if (name && name.trim()) {
-    payload.name = name.trim();
-  }
   const res = await fetch(`${BACKEND_API_BASE}/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -76,7 +73,8 @@ export async function registerUser(email, password, name = '') {
   });
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.detail || 'Failed to register account.');
+    const msg = Array.isArray(errData.detail) ? errData.detail.map((e) => e.msg).join(', ') : errData.detail;
+    throw new Error(msg || 'Failed to register account.');
   }
   return await res.json();
 }
