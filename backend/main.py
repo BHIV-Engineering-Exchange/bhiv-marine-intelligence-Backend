@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Security, status
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -176,6 +178,31 @@ def create_app(
     app.state.database_path = Path(configured_path).resolve()
     app.state.signing_key = signing_key
 
+    logging.basicConfig(level=logging.INFO)
+
+    @app.middleware("http")
+    async def log_requests(request: Request, call_next):
+        request_id = str(uuid4())
+        started = time.perf_counter()
+        try:
+            response = await call_next(request)
+        except Exception:
+            logger.exception("Unhandled error request_id=%s", request_id)
+            response = JSONResponse(
+                status_code=500,
+                content={"detail": "Internal server error.", "request_id": request_id},
+            )
+        response.headers["X-Request-ID"] = request_id
+        logger.info(
+            "request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+            request_id,
+            request.method,
+            request.url.path,
+            response.status_code,
+            (time.perf_counter() - started) * 1000,
+        )
+        return response
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -257,7 +284,7 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found."
             )
         try:
-            with path.open("r", encoding="utf-8") as dataset_file:
+            with path.open("r", encoding="utf-8-sig") as dataset_file:
                 return json.load(dataset_file)
         except FileNotFoundError:
             raise HTTPException(
@@ -285,7 +312,7 @@ def create_app(
                 detail="Assessment not found.",
             )
         try:
-            with path.open("r", encoding="utf-8") as assessment_file:
+            with path.open("r", encoding="utf-8-sig") as assessment_file:
                 return json.load(assessment_file)
         except FileNotFoundError:
             raise HTTPException(
