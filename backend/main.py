@@ -284,7 +284,7 @@ def create_app(
                 status_code=status.HTTP_404_NOT_FOUND, detail="Dataset not found."
             )
         try:
-            with path.open("r", encoding="utf-8") as dataset_file:
+            with path.open("r", encoding="utf-8-sig") as dataset_file:
                 return json.load(dataset_file)
         except FileNotFoundError:
             raise HTTPException(
@@ -312,7 +312,7 @@ def create_app(
                 detail="Assessment not found.",
             )
         try:
-            with path.open("r", encoding="utf-8") as assessment_file:
+            with path.open("r", encoding="utf-8-sig") as assessment_file:
                 return json.load(assessment_file)
         except FileNotFoundError:
             raise HTTPException(
